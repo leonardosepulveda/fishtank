@@ -12,7 +12,7 @@ def _circle_mask(x, y, radius, shape):
     return mask
 
 
-def _spot_intensity(img, x, y, z, radius, mask, agg=np.max):
+def _spot_intensity(img, x, y, z, radius, mask, agg=np.max, z_radius=0):
     """Get intensity vector for a spot."""
     y_min, y_max = max(0, y - radius), min(img.shape[-2], y + radius + 1)
     x_min, x_max = max(0, x - radius), min(img.shape[-1], x + radius + 1)
@@ -25,12 +25,19 @@ def _spot_intensity(img, x, y, z, radius, mask, agg=np.max):
     else:
         if z >= img.shape[-3] or z < 0:
             return np.ones(img.shape[0]) * np.nan
-        intensity = agg(img[:, z, y_min:y_max, x_min:x_max][:, mask], axis=-1)
+        z_min, z_max = max(0, z - z_radius), min(img.shape[-3], z + z_radius + 1)
+        intensity = agg(img[:, z_min:z_max, y_min:y_max, x_min:x_max][:, :, mask].reshape(img.shape[0], -1), axis=-1)
     return intensity
 
 
 def spot_intensities(
-    img: np.ndarray, x: np.ndarray, y: np.ndarray, z: np.ndarray | None = None, radius: int = 5, agg: Callable = np.max
+    img: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray | None = None,
+    radius: int = 5,
+    agg: Callable = np.max,
+    z_radius: int = 0,
 ) -> np.ndarray:
     """Get spot intensities.
 
@@ -49,6 +56,9 @@ def spot_intensities(
     agg
         The aggregation function to use. Called with an (N, C, P) array of
         disc pixels and ``axis=-1``.
+    z_radius
+        Number of z-slices above and below each spot's z to include in the aggregation.
+        0 (default) uses only the spot's z-slice. Ignored for 2D images.
 
     Returns
     -------
@@ -70,6 +80,11 @@ def spot_intensities(
     z = None if z is None else np.asarray(z)
     intensities = np.zeros((len(x), img.shape[0]))
     circle_mask = _circle_mask(radius, radius, radius, (2 * radius + 1, 2 * radius + 1))
+    if z is not None and z_radius > 0:
+        # Several z-slices per spot: per-spot path
+        for i in range(len(x)):
+            intensities[i] = _spot_intensity(img, x[i], y[i], z[i], radius, circle_mask, agg, z_radius)
+        return intensities
     # Spots whose full disc fits in the image are gathered and reduced in chunks
     inside = (y - radius >= 0) & (y + radius < img.shape[-2]) & (x - radius >= 0) & (x + radius < img.shape[-1])
     full = inside
