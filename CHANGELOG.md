@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning][].
 
 ### Changed
 
+- `detect-spots --reg_z_slice` takes one or more z-slices (e.g. `--reg_z_slice 0 1 2`); several give the max projection over them as the registration image. A single slice works as before.
 - `masks_to_polygons` traces each cell on its bounding box instead of scanning the whole volume per cell. Output is unchanged; about 9x faster on a 300-cell 3D volume.
 - `fix_overlaps` splits polygons per cell with one `groupby` and takes the next overlap edge without listing or counting all edges each step. Output is unchanged; on a median LT056 edge tile (102,001 rows, 4,272 cells) it takes 54% of the previous time.
 - `spot_intensities` gathers the discs of all spots that fit in the image and reduces them in one `agg` call per chunk, instead of one call per spot (3-4x faster on 315k spots, identical output). Spots at the image edge keep the per-spot clipped mask.
@@ -42,6 +43,7 @@ and this project adheres to [Semantic Versioning][].
 - `decode-spots --positions` added micron positions to pixel spot coordinates; it now converts them with the new `--scale_factor` (microns per pixel), which is required with `--positions`. **Breaking** for `--positions` callers.
 - `detect-spots --filter` with an skimage filter name (e.g. `gaussian`) no longer fails: the arguments were applied with `**` to the function instead of passed to it, and `gaussian` resolved to the `fishtank.filters.gaussian` module instead of `skimage.filters.gaussian`.
 - `detect-spots --z_drift true` with common bits in several series shifts each series by its (y, x) drift; it applied the (z, y) drift to the (y, x) axes.
+- Frame tables that list a (color, z) pair twice, e.g. an end-of-round bead frame at the same z as a start-of-round one, now read the first frame. The later one replaced it, so the `detect-spots` registration image (the max over the bead frames) took the end frame in place of a start bead frame.
 
 ## [0.3.7]
 
