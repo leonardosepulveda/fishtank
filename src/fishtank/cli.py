@@ -62,6 +62,11 @@ def main():
     subparsers.add_parser(
         "stitch", parents=[scripts.stitch_script.get_parser()], help="Stitch a FOV grid from neighbour overlaps"
     )
+    subparsers.add_parser(
+        "plot-drift",
+        parents=[scripts.plot_drift_script.get_parser()],
+        help="Plot per-round/per-fov drift QC from detect-spots output",
+    )
 
     # Parse arguments and dispatch the function
     args = parser.parse_args()

@@ -8,8 +8,8 @@
 [![Tests][badge-tests]][tests]
 [![Documentation][badge-docs]][documentation]
 
-[badge-tests]: https://img.shields.io/github/actions/workflow/status/jweissmanlab/fishtank/test.yaml?branch=main
-[badge-docs]: https://img.shields.io/readthedocs/fishtank-jsw
+[badge-tests]: https://img.shields.io/github/actions/workflow/status/jweissmanlab/fishtank/test.yaml?branch=main&label=tests
+[badge-docs]: https://img.shields.io/readthedocs/fishtank-jsw/latest?label=docs
 
 A collection of tools for processing MERFISH data
 
@@ -44,8 +44,7 @@ If you found a bug, please use the [issue tracker][].
 [mambaforge]: https://github.com/conda-forge/miniforge#mambaforge
 [scverse discourse]: https://discourse.scverse.org/
 [issue tracker]: https://github.com/jweissmanlab/fishtank/issues
-[tests]: https://github.com/jweissmanlab/fishtank/actions/workflows/test.yml
+[tests]: https://github.com/jweissmanlab/fishtank/actions/workflows/test.yaml
 [documentation]: https://fishtank-jsw.readthedocs.io
 [changelog]: https://fishtank-jsw.readthedocs.io/en/latest/changelog.html
 [api documentation]: https://fishtank-jsw.readthedocs.io/en/latest/api.html
-[pypi]: https://pypi.org/project/fishtank
