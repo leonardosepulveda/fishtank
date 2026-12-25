@@ -8,7 +8,14 @@ import pandas as pd
 import pytest
 from scipy.spatial import cKDTree
 
-from fishtank.scripts.decode_psf_script import DEFAULT_KERNEL, _load_strategy, _resolve_kernel, _tile_jobs, decode_psf
+from fishtank.scripts.decode_psf_script import (
+    DEFAULT_KERNEL,
+    _load_strategy,
+    _register,
+    _resolve_kernel,
+    _tile_jobs,
+    decode_psf,
+)
 
 
 def test_numba_is_a_dependency():
@@ -139,3 +146,22 @@ def test_decode_psf_uses_every_data_plane(tmp_path, bead_z):
     assert (spots.intBC.values[i] == mol.code.values).all()
     # z indexes the data planes, which start at 0.5 um
     np.testing.assert_allclose(spots.global_z, 0.5 * (spots.z + 1))
+
+
+def _bead_stack(n_planes, z, dy=0, dx=0):
+    """Beads at plane ``z``, 2 planes thick, with camera noise."""
+    rng = np.random.default_rng(0)
+    pts = rng.uniform(20, 108, (15, 2)) + (dy, dx)
+    zz, yy, xx = np.meshgrid(np.arange(n_planes), np.arange(128), np.arange(128), indexing="ij")
+    img = sum(np.exp(-((zz - z) ** 2) / 2 - ((yy - y) ** 2 + (xx - x) ** 2) / 4.5) for y, x in pts)
+    return (200 + 5000 * img + np.random.default_rng(n_planes + int(10 * z)).normal(0, 5, img.shape)).astype(np.uint16)
+
+
+@pytest.mark.parametrize(
+    "n_planes, z, dz",
+    [(3, 1, 0), (3, 0, 1), (3, 2, -1), (1, 0, 0), (2, 0, 0), (12, 2, 4), (12, 10, -4)],
+)
+def test_register_z_drift(n_planes, z, dz):
+    # max_z_drift can exceed the number of bead planes
+    ref, mov = _bead_stack(n_planes, z + dz), _bead_stack(n_planes, z, dy=3, dx=-2)
+    assert _register(ref, mov, z_drift=True, max_z_drift=5).tolist() == [dz, -3, 2]
