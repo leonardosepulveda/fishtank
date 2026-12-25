@@ -1,3 +1,4 @@
+import itertools
 import re
 from pathlib import Path
 
@@ -5,7 +6,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fishtank.scripts.decode_psf_script import DEFAULT_KERNEL, _load_strategy, _resolve_kernel, _tile_jobs
+import fishtank as ft
+from fishtank.scripts.decode_psf_script import (
+    DEFAULT_KERNEL,
+    _load_strategy,
+    _resolve_kernel,
+    _tile_jobs,
+    decode_psf,
+    get_parser,
+)
 
 
 def test_numba_is_a_dependency():
@@ -54,3 +63,35 @@ def test_tile_jobs_cover_non_square_images(shape):
     # the first tiles are around the image centre
     y, x = jobs[0]
     assert abs(y + tile / 2 - shape[0] / 2) <= tile / 2 and abs(x + tile / 2 - shape[1] / 2) <= tile / 2
+
+
+def test_decode_psf_microscope(tmp_path):
+    bits = [f"r{i}" for i in range(1, 7)]
+    codes = [np.isin(range(6), pair).astype(int) for pair in itertools.combinations(range(6), 2)]
+    pd.DataFrame(codes, index=[f"c{i}" for i in range(15)], columns=bits).to_csv(tmp_path / "codebook.csv")
+    pd.DataFrame(
+        {"name": ["intBC"], "method": ["psf_mixture"], "file": [tmp_path / "codebook.csv"], "whitelist": [""]}
+    ).to_csv(tmp_path / "strategy.csv", index=False)
+    # Same flags as the XML plus both flips: the image turns 180 degrees
+    attrs = ft.io.read_img("./tests/data/merfish/H0R1/Conv_zscan_00.dax")[1]
+    (tmp_path / "scope.yaml").write_text(
+        f"transpose: {attrs['transpose']}\nflip_horizontal: {not attrs['flip_horizontal']}\n"
+        f"flip_vertical: {not attrs['flip_vertical']}\nmicron_per_pixel: 0.5\n"
+    )
+
+    def run(name, *extra):
+        args = ["-i", "./tests/data/merfish", "-f", "0", "-s", str(tmp_path / "strategy.csv"), "--ref_series", "H0R1"]
+        args += ["-o", str(tmp_path / name), "--decoys", "0", "--threads", "1", *extra]
+        kwargs = vars(get_parser().parse_args(args))
+        kwargs.pop("func")
+        decode_psf(**kwargs)
+        return pd.read_csv(tmp_path / name / "spots_0.csv")
+
+    xml, scope = run("xml"), run("scope", "--microscope", str(tmp_path / "scope.yaml"))
+    # the same molecules, turned (a few faint ones differ because the fit order changes)
+    turned = set(zip(scope.z, 287 - scope.y, 287 - scope.x, scope.intBC, strict=True))
+    same = turned & set(zip(xml.z, xml.y, xml.x, xml.intBC, strict=True))
+    assert len(same) > 200 and len(same) >= 0.95 * max(len(xml), len(scope))
+    # and the pixel size comes from the settings
+    np.testing.assert_allclose(scope.global_x, scope.x * 0.5 + attrs["stage_position"][0])
+    np.testing.assert_allclose(scope.global_y, scope.y * 0.5 + attrs["stage_position"][1])
