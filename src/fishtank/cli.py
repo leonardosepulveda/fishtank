@@ -28,6 +28,21 @@ def main():
         help="Detect spots in an image and quantify their intensity",
     )
     subparsers.add_parser(
+        "decode-psf",
+        parents=[scripts.decode_psf_script.get_parser()],
+        help="Detect and decode barcoded molecules by fitting a mixture of point spread functions",
+    )
+    subparsers.add_parser(
+        "calibrate-psf",
+        parents=[scripts.calibrate_psf_script.get_parser()],
+        help="Pool a first decode-psf pass into a calibration (kernel, illumination, levels)",
+    )
+    subparsers.add_parser(
+        "score-spots",
+        parents=[scripts.score_spots_script.get_parser()],
+        help="Score decoded molecules against decoys and add q-values (estimated false-call rates)",
+    )
+    subparsers.add_parser(
         "decode-spots",
         parents=[scripts.decode_spots_script.get_parser()],
         help="Decode spots using a specified strategy",
@@ -43,6 +58,11 @@ def main():
     subparsers.add_parser("fovs", parents=[scripts.fovs_script.get_parser()], help="List FOVs in a directory")
     subparsers.add_parser(
         "mosaic", parents=[scripts.mosaic_script.get_parser()], help="Create a mosaic from a set of image files"
+    )
+    subparsers.add_parser(
+        "plot-drift",
+        parents=[scripts.plot_drift_script.get_parser()],
+        help="Plot per-round/per-fov drift QC from detect-spots output",
     )
 
     # Parse arguments and dispatch the function
