@@ -121,6 +121,13 @@ def get_parser():
     parser.add_argument("--z_drift", type=parse_bool, default=True, help="Do drift correction in z")
     parser.add_argument("--max_z_drift", type=int, default=5, help="Maximum z drift in slices")
     parser.add_argument("--scale_factor", type=float, default=None, help="Microns per pixel (default from metadata)")
+    parser.add_argument(
+        "--microscope",
+        type=parse_path,
+        default=None,
+        help="YAML file of microscope settings (transpose, flip_horizontal, flip_vertical, micron_per_pixel) "
+        "that override the image XML",
+    )
     parser.set_defaults(func=decode_psf)
     return parser
 
@@ -251,6 +258,7 @@ def decode_psf(
     z_drift: bool = True,
     max_z_drift: int = 5,
     scale_factor: float | None = None,
+    microscope: str | Path | None = None,
     **kwargs,
 ):
     """Detect and decode barcoded molecules by fitting a mixture of point spread functions.
@@ -356,7 +364,10 @@ def decode_psf(
     max_z_drift
         Maximum z drift in slices. Limited to the number of ``reg_bit`` slices minus 2, so that two slices overlap.
     scale_factor
-        Microns per pixel. Default from image metadata.
+        Microns per pixel. Default from ``microscope``, else from image metadata.
+    microscope
+        YAML file of microscope settings that override the image XML (see ``fishtank.io.read_microscope``). Use the
+        same settings for the runs a ``calibration`` or ``illumination`` comes from: its maps are in the image frame.
     """
     logger = FOVLoggerAdapter(logging.getLogger("decode_psf"), {"fov": fov})
     if pm._HAS_TORCH and threads > 1:
@@ -395,7 +406,7 @@ def decode_psf(
     _write_codewords(codebook, output / "codewords.csv")
 
     def read_bits(sc):
-        img, attrs = ft.io.read_fov(input, fov, channels=sc, file_pattern=file_pattern)
+        img, attrs = ft.io.read_fov(input, fov, channels=sc, file_pattern=file_pattern, microscope=microscope)
         return img.reshape(len(sc), -1, *img.shape[-2:]), attrs  # read_img squeezes single bits and planes
 
     def read(series):
