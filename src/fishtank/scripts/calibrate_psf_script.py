@@ -156,9 +156,7 @@ def calibrate_psf(
             "knots": infos[use[0]]["z_levels"]["knots"],
             "on": {b: [round(float(v), 4) for v in knots[i]] for i, b in enumerate(code_bits)},
         }
-        curves = {
-            f: pm.z_level_curves([infos[f]["z_levels"]["on"][b] for b in code_bits], n_planes) for f in use
-        }
+        curves = {f: pm.z_level_curves([infos[f]["z_levels"]["on"][b] for b in code_bits], n_planes) for f in use}
         logger.info(f"Level curves over z: {z_levels['knots']} knots, {knots.min():.2f} to {knots.max():.2f}")
 
     # amplitude of confident molecules in the image centre (anywhere if the centres are empty)
