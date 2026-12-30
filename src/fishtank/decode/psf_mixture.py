@@ -727,11 +727,110 @@ def measure_kernel(
     return tuple(sigma), len(m)
 
 
-def background_noise(R: np.ndarray) -> tuple:
-    """Robust background level and spread of each bit of a (B, Z, Y, X) response (median, 84th - 50th percentile)."""
-    sub = R[:, :, ::2, ::2].reshape(R.shape[0], -1)
-    p50, p84 = np.percentile(sub, [50, 84], axis=1)
+def background_noise(R: np.ndarray, per_plane: bool = False) -> tuple:
+    """Robust background level and spread of each bit of a (B, Z, Y, X) response (median, 84th - 50th percentile).
+
+    With ``per_plane`` both are (B, Z) arrays, one value per bit and z-slice.
+    """
+    sub = R[:, :, ::2, ::2].reshape(*R.shape[: 2 if per_plane else 1], -1)
+    p50, p84 = np.percentile(sub, [50, 84], axis=-1)
     return p50, np.maximum(p84 - p50, 1e-6)
+
+
+def z_level_basis(z: np.ndarray, n_planes: int, n_knots: int) -> np.ndarray:
+    """Weights (len(z), n_knots) that interpolate linearly between knots evenly spaced from the first to the last plane."""
+    pos = np.asarray(z, float) * (n_knots - 1) / max(n_planes - 1, 1)
+    j = np.clip(np.floor(pos).astype(int), 0, n_knots - 2)
+    basis = np.zeros((len(pos), n_knots))
+    rows = np.arange(len(pos))
+    basis[rows, j], basis[rows, j + 1] = 1 - (pos - j), pos - j
+    return basis
+
+
+def z_level_curves(knots: np.ndarray, n_planes: int) -> np.ndarray:
+    """Level curves (B, n_planes) from their values at the knots (B, n_knots), interpolated in log."""
+    knots = np.asarray(knots, float)
+    return np.exp(z_level_basis(np.arange(n_planes), n_planes, knots.shape[1]) @ np.log(knots).T).T
+
+
+def fit_z_levels(
+    u: np.ndarray,
+    amp: np.ndarray,
+    on: np.ndarray,
+    weights: np.ndarray,
+    z: np.ndarray,
+    n_planes: int,
+    n_knots: int,
+    n0: float = 50.0,
+    iters: int = 5,
+) -> tuple:
+    """How the response of confident molecules still changes with depth, per bit and knot.
+
+    The responses must already be divided by the current level curves, so a result of 1 everywhere means the curves
+    describe the data. The change at a knot is the product of two parts, each measured on the molecules near the knot
+    (weighted by ``weights`` times the knot's interpolation weight) against the molecules at all depths:
+
+    * every bit together: the median molecule amplitude;
+    * each bit by itself: the median response of the bit in the molecules that have it ON, relative to their amplitude.
+
+    Parameters
+    ----------
+    u
+        (N, B) unmixed responses of the molecules, in units of the current levels.
+    amp
+        (N,) molecule amplitudes.
+    on
+        (N, B) boolean, the ON bits of each molecule's codeword.
+    weights
+        (N,) weight of each molecule (the probability that it is real; 0 leaves it out).
+    z
+        (N,) z-slice of each molecule.
+    n_planes
+        Number of z-slices of the stack.
+    n_knots
+        Number of knots, evenly spaced from the first to the last z-slice.
+    n0
+        Number of molecules at which half of a measured change is trusted.
+    iters
+        Passes over the molecules; each measures what the earlier ones left.
+
+    Returns
+    -------
+    change
+        (B, n_knots) measured change, 1 where it could not be measured.
+    trust
+        (B, n_knots) weight between 0 and 1 of the measurement, ``n / (n + n0)`` with n the weighted molecules behind
+        the smaller of the two parts.
+    """
+    u, amp, on = np.asarray(u, float), np.asarray(amp, float), np.asarray(on, bool)
+    weights = np.asarray(weights, float)
+    n_bits = u.shape[1]
+    basis = z_level_basis(z, n_planes, n_knots)
+    hat = basis * weights[:, None]
+    change, n = np.ones((n_bits, n_knots)), np.zeros((n_bits, n_knots))
+    for _ in range(iters):
+        # a bit's own trend also moves the amplitude of its molecules, so one pass finds only part of it: divide
+        # the responses by what was found (the amplitude follows its ON bits) and measure what is left
+        found = np.exp(basis @ np.log(change).T)
+        left = u / found
+        scale = (left * on).sum(axis=1) / np.maximum((u * on).sum(axis=1), 1e-9)
+        left_amp = amp * scale
+        rel = left / np.maximum(left_amp, 1e-6)[:, None]
+        all_amp = weighted_median(left_amp, weights)
+        all_rel = [weighted_median(rel[:, b], weights * on[:, b]) for b in range(n_bits)]
+        step = np.ones_like(change)
+        for j in range(n_knots):
+            common = weighted_median(left_amp, hat[:, j]) / all_amp if hat[:, j].sum() >= 5 else np.nan
+            for b in range(n_bits):
+                w = hat[:, j] * on[:, b]
+                n[b, j] = w.sum()
+                own = weighted_median(rel[:, b], w) / all_rel[b] if n[b, j] >= 5 else np.nan
+                if np.isfinite(common) and np.isfinite(own) and common > 0 and own > 0:
+                    step[b, j] = common * own
+                else:
+                    n[b, j] = 0
+        change *= step
+    return change, n / (n + n0)
 
 
 def fit_illumination(

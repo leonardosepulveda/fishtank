@@ -105,6 +105,13 @@ def get_parser():
     )
     parser.add_argument("--level_iters", type=int, default=3, help="ON/OFF level refinement iterations")
     parser.add_argument(
+        "--z_levels",
+        type=int,
+        default=0,
+        help="Let each bit's ON level change with depth: number of knots of its curve over z (0: one level per bit; "
+        "default: as the --calibration)",
+    )
+    parser.add_argument(
         "--common_bits",
         type=parse_list,
         default=None,
@@ -235,6 +242,7 @@ def decode_psf(
     max_dist: float = 0.7,
     model_off: bool = True,
     level_iters: int = 3,
+    z_levels: int = 0,
     min_level_molecules: int = 200,
     common_bits: list[str] | None = None,
     min_common: float = 0.1,
@@ -328,6 +336,18 @@ def decode_psf(
         then matched as templates with 1 in ON bits and the OFF level elsewhere.
     level_iters
         Number of ON/OFF level refinement iterations on the central tiles.
+    z_levels
+        Number of knots of a level curve over z, for stacks in which the bits do not dim alike with depth (thick
+        tissue: in one 55 um sample some rounds brightened 3-fold with depth while the others dimmed 4-fold). 0 keeps
+        one ON level per bit for the whole stack. With 2 or more, each bit's ON level is ``on_level`` times a curve
+        interpolated (in log) between that many knots, evenly spaced from the first to the last z-slice. The curve is
+        fitted in the level iterations from the confident molecules near each knot: the amplitude of all of them, and
+        each bit's response in the molecules that have it ON (:func:`fishtank.decode.psf_mixture.fit_z_levels`).
+        Knots with few molecules stay close to the starting curve, which is flat, or the pooled curve of the
+        ``calibration`` when that was made from runs with ``z_levels``. Curves are kept within 5-fold of their mean,
+        and the candidate threshold is then set per z-slice, as dividing by a low level also raises the noise.
+        ``on_level`` is the bit's mean level over z, and the knot values are written to ``info_{fov}.json``. A
+        calibration with curves turns this on with its number of knots.
     common_bits
         Optional. Bits that every real molecule carries (e.g. the common readouts r52, r53). When given, ON/OFF levels
         are estimated only from target-codeword molecules whose common-bit signal (the minimum over ``common_bits``,
@@ -360,6 +380,12 @@ def decode_psf(
     name, codebook, lr_weights = _load_strategy(strategy, decoys)
     code_bits = list(codebook.columns)
     calib = load_calibration(calibration) if calibration is not None else None
+    calib_z = calib.get("z_levels") if calib is not None else None
+    if calib_z and z_levels not in (0, calib_z["knots"]):
+        raise ValueError(f"--z_levels {z_levels} but the calibration has curves of {calib_z['knots']} knots")
+    z_levels = calib_z["knots"] if calib_z else z_levels
+    if z_levels == 1 or z_levels < 0:
+        raise ValueError("--z_levels needs 0 (off) or at least 2 knots")
     kernel_sigma = _resolve_kernel(kernel_sigma, calib)
     if illumination is None and calib is not None and calib.get("illumination"):
         illumination = calib["dir"]
@@ -461,6 +487,24 @@ def decode_psf(
     center = by_center[:4]
     cb = codebook.values
     filt_cache = {}
+    # Level curves over z: each bit's ON level is on[bit] x curve[bit, z]. All ones (no effect) without --z_levels.
+    n_planes = code_img.shape[1]
+    if z_levels and n_planes < 2:
+        raise ValueError("--z_levels needs a stack of at least 2 z-slices")
+    z_prior = np.ones((len(code_bits), max(z_levels, 2)))
+    if calib_z:
+        z_prior = np.array([calib_z["on"][b] for b in code_bits], float)
+    zlev = {"knots": z_prior.copy(), "curve": pm.z_level_curves(z_prior, n_planes).astype(np.float32)}
+
+    def update_z_levels(mol, u, k, amp, w):
+        """Refit the level curves; returns each bit's change of mean level, which belongs in its ON level."""
+        change, trust = pm.fit_z_levels(u, amp, cb[k] > 0, w, mol.z.values, n_planes, z_levels)
+        # the measured curve, pulled towards the starting curve where few molecules support it
+        knots = z_prior * (zlev["knots"] * change / z_prior) ** trust
+        mean = np.exp(np.log(pm.z_level_curves(knots, n_planes)).mean(axis=1))
+        zlev["knots"] = np.clip(knots / mean[:, None], 1 / 5, 5)
+        zlev["curve"] = pm.z_level_curves(zlev["knots"], n_planes).astype(np.float32)
+        return mean.astype(np.float32)
 
     def filtered(yx):
         if yx in filt_cache:
@@ -479,7 +523,7 @@ def decode_psf(
         y0, x0 = yx
         ya, xa = max(y0 - pad, 0), max(x0 - pad, 0)
         R = filtered(yx)
-        R /= on[:, None, None, None]
+        R /= (on[:, None] * zlev["curve"])[:, :, None, None]
         if method == "pixel" and not params.get("bootstrap", False):  # the ON-level bootstrap always uses greedy
             mol = pm.pixel_decode(R, cb, min_magnitude=pixel_min_magnitude, max_dist=params["max_dist"], off=off)
         else:
@@ -498,7 +542,7 @@ def decode_psf(
             ],
             axis=1,
         )
-        return vals / on
+        return vals / (on * zlev["curve"][:, mol.z.values].T)
 
     is_target = ~codebook.index.isin(list(codebook.attrs["decoys"]))
     n_targets, n_decoys = int(is_target.sum()), int((~is_target).sum())
@@ -603,6 +647,8 @@ def decode_psf(
                 bit = on / (on_cal * brightness) * new
                 on = (on_cal * bit * new_brightness).astype(np.float32)
                 brightness = new_brightness
+                if z_levels:
+                    on = on * update_z_levels(mol, u, k, amp, w)
                 logger.info(
                     f"Levels iteration {it}: {n_level:.0f} weighted molecules in {len(level_tiles)} tiles, brightness "
                     f"{brightness:.2f}, max bit change {np.abs(new - 1).max():.2f}"
@@ -666,6 +712,8 @@ def decode_psf(
                     # OFF levels are relative to the old ON levels; express them relative to the new ones
                     off = (new_off / ratio).astype(np.float32)
                     on = (on * ratio).astype(np.float32)
+                    if z_levels:
+                        on = on * update_z_levels(mol, u, k, amp, w)
                     n_level = float(w.sum())
                     logger.info(
                         f"ON/OFF levels iteration {it}: {n_level:.0f} weighted molecules, max ON change "
@@ -677,13 +725,26 @@ def decode_psf(
         # Background noise of the summed normalized response sets a floor for candidates
         p50, spread = [], []
         for R in ex.map(filtered, center):
-            a, b = pm.background_noise(R)
+            a, b = pm.background_noise(R, per_plane=bool(z_levels))
             p50.append(a)
             spread.append(b)
         p50, spread = np.median(p50, axis=0), np.median(spread, axis=0)
-        noise_thr = float((p50 / on).sum() + cand_snr * np.sqrt(((spread / on) ** 2).sum()))
-        cand_thr = max(cand_threshold, noise_thr) if cand_snr > 0 else cand_threshold
-        info.update({"noise_threshold": round(noise_thr, 3), "cand_threshold": round(cand_thr, 3)})
+        if z_levels:
+            # one threshold per z-slice: dividing by a low level also raises the noise there
+            on_z = on[:, None] * zlev["curve"]
+            noise_z = (p50 / on_z).sum(axis=0) + cand_snr * np.sqrt(((spread / on_z) ** 2).sum(axis=0))
+            thr_z = np.maximum(cand_threshold, noise_z) if cand_snr > 0 else np.full(n_planes, cand_threshold)
+            cand_thr = thr_z.astype(np.float32)[:, None, None]
+            noise_thr, shown_thr, spread = float(np.median(noise_z)), float(np.median(thr_z)), np.median(spread, axis=1)
+            info["z_levels"] = {
+                "knots": z_levels,
+                "on": {b: [round(float(v), 4) for v in zlev["knots"][i]] for i, b in enumerate(code_bits)},
+                "cand_threshold": [round(float(v), 3) for v in thr_z],
+            }
+        else:
+            noise_thr = float((p50 / on).sum() + cand_snr * np.sqrt(((spread / on) ** 2).sum()))
+            cand_thr = shown_thr = max(cand_threshold, noise_thr) if cand_snr > 0 else cand_threshold
+        info.update({"noise_threshold": round(noise_thr, 3), "cand_threshold": round(shown_thr, 3)})
         filt_cache.clear()
         if level_source == "none":
             logger.warning("Too few molecules to set ON levels and no --calibration: writing no molecules")
@@ -703,7 +764,7 @@ def decode_psf(
             )
         else:
             logger.info(
-                f"Fitting molecules in {len(jobs)} tiles, candidate threshold {cand_thr:.2f} [{time.time() - t0:.0f}s]"
+                f"Fitting molecules in {len(jobs)} tiles, candidate threshold {shown_thr:.2f} [{time.time() - t0:.0f}s]"
             )
             params = dict(fit_params, cand_threshold=cand_thr)
             mol = pd.concat(ex.map(lambda j: fit(j, on, off, **params), jobs), ignore_index=True)
@@ -741,7 +802,7 @@ def decode_psf(
     spots["global_y"] = y * scale + ref_attrs["stage_position"][1]
     spots["global_z"] = np.asarray(ref_attrs["z_offsets"])[z]
     intens = u.copy()
-    intens[:, : len(code_bits)] *= on  # back to filtered image units
+    intens[:, : len(code_bits)] *= on * zlev["curve"][:, z].T  # back to filtered image units
     intens = pd.DataFrame(intens, columns=all_bits)
     spots = pd.concat([spots, intens], axis=1)
     spots[name] = codebook.index.values[k]

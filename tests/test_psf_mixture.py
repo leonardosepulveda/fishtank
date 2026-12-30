@@ -196,3 +196,59 @@ def test_unmix_skips_huge_clusters():
     u, overlap = pm.unmix(values, pos, (1.0, 1.0, 1.0), max_cluster=10)
     assert np.isnan(overlap[:30]).all() and overlap[30] == 0
     np.testing.assert_allclose(u[:30], 1.0)
+
+
+def test_z_level_curves_interpolate_in_log():
+    basis = pm.z_level_basis(np.arange(9), 9, 3)
+    assert np.allclose(basis.sum(axis=1), 1) and np.allclose(basis[[0, 4, 8]], np.eye(3))
+    curves = pm.z_level_curves([[1, 4, 1], [2, 2, 2]], 9)
+    assert curves.shape == (2, 9) and np.allclose(curves[1], 2)
+    assert np.allclose(curves[0, [0, 2, 4, 8]], [1, 2, 4, 1])
+
+
+def _z_molecules(n, n_planes=41, seed=0):
+    """Molecules of a 6-bit code (3 bits ON) whose bits 0 and 1 change with depth in opposite ways."""
+    rng = np.random.default_rng(seed)
+    z = rng.integers(0, n_planes, n)
+    on = np.zeros((n, 6), bool)
+    for i in range(n):
+        on[i, rng.choice(6, 3, replace=False)] = True
+    depth = z / (n_planes - 1)
+    level = np.ones((n, 6))
+    level[:, 0], level[:, 1] = 2.0**depth, 2.0**-depth  # x2 and x0.5 from the first to the last plane
+    u = on * level * rng.normal(1, 0.05, (n, 6))
+    amp = (u * on).sum(axis=1) / 3
+    return u, amp, on, z, n_planes
+
+
+def test_fit_z_levels_measures_each_bits_trend():
+    u, amp, on, z, n_planes = _z_molecules(20000)
+    change, trust = pm.fit_z_levels(u, amp, on, np.ones(len(z)), z, n_planes, 3, n0=50)
+    assert trust.min() > 0.9
+    # bit 0 doubles and bit 1 halves over the stack; the other bits stay flat next to them
+    assert change[0, 2] / change[0, 0] == pytest.approx(2, rel=0.08)
+    assert change[1, 2] / change[1, 0] == pytest.approx(0.5, rel=0.08)
+    assert np.allclose(change[2:, 2] / change[2:, 0], 1, atol=0.05)
+    # dividing by the fitted curves leaves nothing to fit
+    curves = pm.z_level_curves(change, n_planes)
+    flat = u / curves[:, z].T
+    again, _ = pm.fit_z_levels(flat, (flat * on).sum(axis=1) / 3, on, np.ones(len(z)), z, n_planes, 3)
+    assert np.allclose(again, 1, atol=0.05)
+
+
+def test_fit_z_levels_trusts_few_molecules_little():
+    u, amp, on, z, n_planes = _z_molecules(60)
+    change, trust = pm.fit_z_levels(u, amp, on, np.ones(len(z)), z, n_planes, 3, n0=50)
+    assert trust.max() < 0.5 and np.isfinite(change).all()
+    # molecules with no weight are left out, and a knot without molecules reports no change
+    change, trust = pm.fit_z_levels(u, amp, on, (z < 5).astype(float), z, n_planes, 3)
+    assert np.all(change[:, 2] == 1) and np.all(trust[:, 2] == 0)
+
+
+def test_background_noise_per_plane():
+    R = np.random.default_rng(0).normal(0, 1, (2, 3, 64, 64)).astype(np.float32)
+    R[:, 2] *= 4
+    p50, spread = pm.background_noise(R)
+    assert p50.shape == spread.shape == (2,)
+    p50, spread = pm.background_noise(R, per_plane=True)
+    assert spread.shape == (2, 3) and np.all(spread[:, 2] > 3 * spread[:, 0])

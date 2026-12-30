@@ -59,6 +59,8 @@ def calibrate_psf(
       median level of the color; **OFF levels**: per bit, the median over FOVs of OFF / ON;
     * **amplitude**: the median amplitude of confident molecules in the central quarter of the image, so each FOV can
       fit its overall brightness;
+    * **level curves over z**: only when pass 1 ran with ``decode-psf --z_levels``: per bit, the median over FOVs of
+      the curve's value at each knot. decode-psf then starts every FOV from these curves;
     * **illumination**: per color, a smooth gain map fitted to the brightness of confident molecules (each ON bit's
       intensity over its FOV's ON level) against position, see :func:`fishtank.decode.psf_mixture.fit_illumination`.
       If pass 1 was itself illumination-corrected, the new map is the residual times the old one.
@@ -141,6 +143,24 @@ def calibrate_psf(
     on_cal = rel.median(axis=1) * color_of.map(color_med.median(axis=1))
     off_cal = off.median(axis=1).clip(0, 0.5)
 
+    # level curves over z (decode-psf --z_levels): the median over FOVs at each knot, with a mean of 1 over z
+    z_levels, curves = None, {}
+    with_z = [f for f in use if infos[f].get("z_levels")]
+    if with_z:
+        if len(with_z) < len(use) or len({infos[f]["z_levels"]["knots"] for f in use}) > 1:
+            raise ValueError("Every FOV must come from decode-psf runs with the same --z_levels")
+        n_planes = infos[use[0]]["image_shape"][0]
+        knots = np.exp(np.median([[np.log(infos[f]["z_levels"]["on"][b]) for b in code_bits] for f in use], axis=0))
+        knots /= np.exp(np.log(pm.z_level_curves(knots, n_planes)).mean(axis=1))[:, None]
+        z_levels = {
+            "knots": infos[use[0]]["z_levels"]["knots"],
+            "on": {b: [round(float(v), 4) for v in knots[i]] for i, b in enumerate(code_bits)},
+        }
+        curves = {
+            f: pm.z_level_curves([infos[f]["z_levels"]["on"][b] for b in code_bits], n_planes) for f in use
+        }
+        logger.info(f"Level curves over z: {z_levels['knots']} knots, {knots.min():.2f} to {knots.max():.2f}")
+
     # amplitude of confident molecules in the image centre (anywhere if the centres are empty)
     shape = infos[use[0]]["image_shape"][-2:]
     confident = {
@@ -191,7 +211,10 @@ def calibrate_psf(
                 ys, xs, vs = per_color[colors[bit]]
                 ys.append(s.y.values[m])
                 xs.append(s.x.values[m])
-                vs.append(s[bit].values[m] / chans[f].loc[bit, "on_level"])
+                level = chans[f].loc[bit, "on_level"]
+                if curves:
+                    level = level * curves[f][b][s.z.values[m]]
+                vs.append(s[bit].values[m] / level)
         for c, (ys, xs, vs) in per_color.items():
             g = pm.fit_illumination(np.concatenate(ys), np.concatenate(xs), np.concatenate(vs), tuple(shape))
             if c in prev and prev[c].exists():
@@ -214,6 +237,8 @@ def calibrate_psf(
     }
     if not kernel:
         calib.pop("kernel_sigma")
+    if z_levels:
+        calib["z_levels"] = z_levels
     with open(output / "calibration.json", "w") as f:
         json.dump(calib, f, indent=1)
     qc.join(measured.add_prefix("kernel_")).to_csv(output / "calibration_fovs.csv")
