@@ -833,6 +833,64 @@ def fit_z_levels(
     return change, n / (n + n0)
 
 
+def z_level_shift(top: np.ndarray, shape: tuple, n_planes: int) -> np.ndarray:
+    """How many slices to add to z so that the top of the sample falls on the last slice, for every pixel.
+
+    Parameters
+    ----------
+    top
+        A 2-D map of the z-slice at which the sample ends, on any regular grid that covers the image.
+    shape
+        Image shape (y, x). The map is stretched onto it, linearly between the centres of its cells.
+    n_planes
+        Number of z-slices of the stack.
+    """
+    top = np.asarray(top, float)
+    if top.ndim != 2 or not np.isfinite(top).all():
+        raise ValueError("The map of the top of the sample must be a 2-D array without missing values")
+    top = ndi.zoom(top, np.divide(shape, top.shape), order=1, mode="nearest", grid_mode=True)
+    return n_planes - 1 - np.rint(np.clip(top, 0, n_planes - 1)).astype(np.int64)
+
+
+def pool_z_levels(knots: np.ndarray, trust: np.ndarray, iters: int = 50) -> tuple:
+    """One level curve per bit from the curves of several FOVs that each cover only a part of it.
+
+    A FOV's curve is only known up to a factor, and only at the knots where it has molecules. So the factors and the
+    common curve are found together: the curve is the weighted median over FOVs, the factor the weighted mean over
+    knots.
+
+    Parameters
+    ----------
+    knots
+        (F, B, K) level of each FOV, bit and knot.
+    trust
+        (F, B, K) weight of each of them (0: not measured).
+    iters
+        Number of passes.
+
+    Returns
+    -------
+    pooled
+        (B, K) common curve. Knots that no FOV measured take the value of the nearest ones that were.
+    factor
+        (F, B) each FOV's level relative to the common curve.
+    """
+    logs, trust = np.log(np.asarray(knots, float)), np.asarray(trust, float)
+    n_fovs, n_bits, n_knots = logs.shape
+    pooled, factor = np.zeros((n_bits, n_knots)), np.zeros((n_fovs, n_bits))
+    total = np.maximum(trust.sum(axis=2), 1e-9)
+    for b in range(n_bits):
+        seen = np.flatnonzero(trust[:, b].sum(axis=0) > 0)
+        if len(seen) == 0:
+            continue
+        for _ in range(iters):
+            left = logs[:, b] - factor[:, b, None]
+            medians = [weighted_median(left[:, j], trust[:, b, j]) for j in seen]
+            pooled[b] = np.interp(np.arange(n_knots), seen, medians)
+            factor[:, b] = ((logs[:, b] - pooled[b]) * trust[:, b]).sum(axis=1) / total[:, b]
+    return np.exp(pooled), np.exp(factor)
+
+
 def fit_illumination(
     y: np.ndarray,
     x: np.ndarray,

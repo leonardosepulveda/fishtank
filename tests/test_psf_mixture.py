@@ -252,3 +252,29 @@ def test_background_noise_per_plane():
     assert p50.shape == spread.shape == (2,)
     p50, spread = pm.background_noise(R, per_plane=True)
     assert spread.shape == (2, 3) and np.all(spread[:, 2] > 3 * spread[:, 0])
+
+
+def test_z_level_shift_puts_the_top_on_the_last_slice():
+    shift = pm.z_level_shift(np.array([[10.0, 30.0]]), (6, 40), 41)
+    assert shift.shape == (6, 40)
+    assert np.all(shift[:, :10] == 30) and np.all(shift[:, 30:] == 10)  # flat outside the centres of the cells
+    assert np.all(np.diff(shift[0]) <= 0) and shift[0, 20] == pytest.approx(20, abs=1)
+    assert np.all(pm.z_level_shift(np.full((3, 3), 40), (6, 40), 41) == 0)
+    with pytest.raises(ValueError):
+        pm.z_level_shift(np.array([[1.0, np.nan]]), (6, 40), 41)
+
+
+def test_pool_z_levels_joins_fovs_that_cover_different_depths():
+    true = np.array([[0.25, 0.5, 1.0, 2.0, 4.0], [1.0, 1.0, 1.0, 1.0, 1.0]])
+    # two thin samples cover only the last knots; what is written at the others is not a measurement
+    factor = np.array([[1.0, 1.0], [0.4, 2.0], [0.4, 1.0]])
+    knots = true[None] * factor[:, :, None]
+    trust = np.ones((3, 2, 5))
+    knots[1:, :, :3], trust[1:, :, :3] = 1.0, 0.0
+    pooled, found = pm.pool_z_levels(knots, trust)
+    assert np.allclose(pooled / pooled[:, 4:], true / true[:, 4:], rtol=1e-3)
+    assert np.allclose(found[1] / found[0], factor[1] / factor[0], rtol=1e-3)
+    # a knot nobody measured takes its neighbour's level
+    trust[0, :, 0] = 0
+    pooled, _ = pm.pool_z_levels(knots, trust)
+    assert np.allclose(pooled[:, 0], pooled[:, 1])

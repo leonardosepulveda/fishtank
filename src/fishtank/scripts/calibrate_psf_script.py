@@ -60,7 +60,8 @@ def calibrate_psf(
     * **amplitude**: the median amplitude of confident molecules in the central quarter of the image, so each FOV can
       fit its overall brightness;
     * **level curves over z**: only when pass 1 ran with ``decode-psf --z_levels``: per bit, the median over FOVs of
-      the curve's value at each knot. decode-psf then starts every FOV from these curves;
+      the curve's value at each knot. decode-psf then starts every FOV from these curves. With ``--z_top`` each FOV
+      counts where it has molecules, see :func:`fishtank.decode.psf_mixture.pool_z_levels`;
     * **illumination**: per color, a smooth gain map fitted to the brightness of confident molecules (each ON bit's
       intensity over its FOV's ON level) against position, see :func:`fishtank.decode.psf_mixture.fit_illumination`.
       If pass 1 was itself illumination-corrected, the new map is the residual times the old one.
@@ -137,11 +138,6 @@ def calibrate_psf(
     # ON / OFF levels
     on = pd.DataFrame({f: chans[f].loc[code_bits, "on_level"] for f in use})
     off = pd.DataFrame({f: chans[f].loc[code_bits, "off_level"] / chans[f].loc[code_bits, "on_level"] for f in use})
-    color_of = pd.Series(colors)
-    color_med = on.groupby(color_of).median()  # color x FOV
-    rel = on / color_med.loc[color_of.values].set_axis(on.index)
-    on_cal = rel.median(axis=1) * color_of.map(color_med.median(axis=1))
-    off_cal = off.median(axis=1).clip(0, 0.5)
 
     # level curves over z (decode-psf --z_levels): the median over FOVs at each knot, with a mean of 1 over z
     z_levels, curves = None, {}
@@ -150,14 +146,34 @@ def calibrate_psf(
         if len(with_z) < len(use) or len({infos[f]["z_levels"]["knots"] for f in use}) > 1:
             raise ValueError("Every FOV must come from decode-psf runs with the same --z_levels")
         n_planes = infos[use[0]]["image_shape"][0]
-        knots = np.exp(np.median([[np.log(infos[f]["z_levels"]["on"][b]) for b in code_bits] for f in use], axis=0))
-        knots /= np.exp(np.log(pm.z_level_curves(knots, n_planes)).mean(axis=1))[:, None]
+        top = [bool(infos[f]["z_levels"].get("top")) for f in use]
+        if any(top) and not all(top):
+            raise ValueError("Every FOV must come from decode-psf runs with --z_top, or none")
+        per_fov = np.array([[infos[f]["z_levels"]["on"][b] for b in code_bits] for f in use], float)
+        factor = np.ones(per_fov.shape[:2])
+        if all(top):  # a FOV measures the curve only as deep as its sample reaches below the top
+            trust = np.array([[infos[f]["z_levels"]["trust"][b] for b in code_bits] for f in use], float)
+            knots, factor = pm.pool_z_levels(per_fov, trust)
+        else:
+            knots = np.exp(np.median(np.log(per_fov), axis=0))
+        mean = np.exp(np.log(pm.z_level_curves(knots, n_planes)).mean(axis=1))
+        knots /= mean[:, None]
+        if all(top):  # ON levels relative to the common curve instead of each FOV's own mean
+            on *= pd.DataFrame(factor.T * mean[:, None], index=on.index, columns=on.columns)
         z_levels = {
             "knots": infos[use[0]]["z_levels"]["knots"],
             "on": {b: [round(float(v), 4) for v in knots[i]] for i, b in enumerate(code_bits)},
         }
+        if all(top):
+            z_levels["top"] = True
         curves = {f: pm.z_level_curves([infos[f]["z_levels"]["on"][b] for b in code_bits], n_planes) for f in use}
         logger.info(f"Level curves over z: {z_levels['knots']} knots, {knots.min():.2f} to {knots.max():.2f}")
+
+    color_of = pd.Series(colors)
+    color_med = on.groupby(color_of).median()  # color x FOV
+    rel = on / color_med.loc[color_of.values].set_axis(on.index)
+    on_cal = rel.median(axis=1) * color_of.map(color_med.median(axis=1))
+    off_cal = off.median(axis=1).clip(0, 0.5)
 
     # amplitude of confident molecules in the image centre (anywhere if the centres are empty)
     shape = infos[use[0]]["image_shape"][-2:]
@@ -211,7 +227,7 @@ def calibrate_psf(
                 xs.append(s.x.values[m])
                 level = chans[f].loc[bit, "on_level"]
                 if curves:
-                    level = level * curves[f][b][s.z.values[m]]
+                    level = level * curves[f][b][(s.level_z if "level_z" in s else s.z).values[m]]
                 vs.append(s[bit].values[m] / level)
         for c, (ys, xs, vs) in per_color.items():
             g = pm.fit_illumination(np.concatenate(ys), np.concatenate(xs), np.concatenate(vs), tuple(shape))
