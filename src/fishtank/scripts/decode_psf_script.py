@@ -13,6 +13,7 @@ import skimage as ski
 from scipy.spatial import cKDTree
 
 import fishtank as ft
+from fishtank.correct import local_drift as ld
 from fishtank.decode import psf_mixture as pm
 
 from ._utils import parse_bool, parse_int_or_str, parse_list, parse_path
@@ -120,6 +121,13 @@ def get_parser():
     parser.add_argument("--threads", type=int, default=4, help="Threads")
     parser.add_argument("--z_drift", type=parse_bool, default=True, help="Do drift correction in z")
     parser.add_argument("--max_z_drift", type=int, default=5, help="Maximum z drift in slices")
+    parser.add_argument(
+        "--local_drift",
+        type=str,
+        default=None,
+        help="Bit of the reference series that every molecule carries (e.g. r53): after the bead shift, register every "
+        "other bit to it with a shift that changes over the FOV and with depth, e.g. for a gel that swells",
+    )
     parser.add_argument("--scale_factor", type=float, default=None, help="Microns per pixel (default from metadata)")
     parser.set_defaults(func=decode_psf)
     return parser
@@ -242,6 +250,7 @@ def decode_psf(
     threads: int = 4,
     z_drift: bool = True,
     max_z_drift: int = 5,
+    local_drift: str | None = None,
     scale_factor: float | None = None,
     **kwargs,
 ):
@@ -346,6 +355,13 @@ def decode_psf(
         Correct drift in z.
     max_z_drift
         Maximum z drift in slices.
+    local_drift
+        A bit of ``ref_series`` that every molecule carries (a common bit). The bead shift is one shift per series, so
+        it cannot follow a sample that swells or tilts between rounds. With this, every other bit is matched to
+        ``local_drift`` in blocks after its bead shift, a smooth 3D shift field is fitted to the blocks
+        (:mod:`fishtank.correct.local_drift`), and the bit is resampled along it. This also removes the chromatic shift
+        between colors. Molecule positions are then those of the ``local_drift`` bit. The block shifts and the fitted
+        field at each block are written to ``local_drift_{fov}.csv``.
     scale_factor
         Microns per pixel. Default from image metadata.
     """
@@ -379,6 +395,8 @@ def decode_psf(
     if missing:
         raise ValueError(f"Bits {missing} are not in the color usage file")
     all_bits = code_bits + quant_bits
+    if local_drift is not None and local_drift not in set(channels.bit[channels.series == ref_series]) & set(all_bits):
+        raise ValueError(f"--local_drift {local_drift} is not a decoded or quantified bit of {ref_series}")
     use = channels[channels.bit.isin(all_bits)]
     series_order = [ref_series] + [s for s in dict.fromkeys(use.series) if s != ref_series]
     output = Path(output)
@@ -406,6 +424,28 @@ def decode_psf(
 
     ref = {}
     ref_ready = threading.Event()
+    local_shifts = {}
+
+    def filtered_bit(b, im, drift):
+        """Image of a bit after illumination correction, bead shift and background subtraction."""
+        if bit_color[b] in gains:
+            if gains[bit_color[b]].shape != im.shape[-2:]:
+                raise ValueError(f"Illumination map {gains[bit_color[b]].shape} does not match {im.shape[-2:]}")
+            im = im.astype(np.float32) / gains[bit_color[b]]
+        return np.minimum(pm.highpass(_shift(im, drift), bg_sigma), 65535).astype(np.uint16)
+
+    def follow_local_drift(b, hp):
+        """Register a bit to the ``local_drift`` bit with a shift that changes over the FOV and with depth."""
+        shifts = ld.block_shifts(ref["local"], ld.bin_yx(hp))
+        field = ld.fit_shift_field(shifts, hp.shape)
+        if field is None:
+            logger.warning(f"Bit {b}: too few blocks match {local_drift}, only its bead shift is corrected")
+            fitted = np.zeros((len(shifts), 3))
+        else:
+            hp = ld.apply_shift_field(hp, field)
+            fitted = ld.shift_field(field, shifts.z, shifts.y, shifts.x)
+        local_shifts[b] = shifts.assign(bit=b, fit_dz=fitted[:, 0], fit_dy=fitted[:, 1], fit_dx=fitted[:, 2])
+        return hp
 
     def process(series, bits, img):
         if series == ref_series:
@@ -415,11 +455,9 @@ def decode_psf(
         for b, im in zip(bits, img, strict=True):
             if b not in code_bits and b not in quant_bits:
                 continue
-            if bit_color[b] in gains:
-                if gains[bit_color[b]].shape != im.shape[-2:]:
-                    raise ValueError(f"Illumination map {gains[bit_color[b]].shape} does not match {im.shape[-2:]}")
-                im = im.astype(np.float32) / gains[bit_color[b]]
-            hp = np.minimum(pm.highpass(_shift(im, drift), bg_sigma), 65535).astype(np.uint16)
+            hp = filtered_bit(b, im, drift)
+            if local_drift is not None and b != local_drift:
+                hp = follow_local_drift(b, hp)
             if b in code_bits:
                 ref["code_img"][code_bits.index(b)] = hp
             else:
@@ -433,6 +471,8 @@ def decode_psf(
             if series == ref_series:
                 ref["beads"], ref["attrs"] = img[bits.index(reg_bit)], attrs
                 ref["code_img"] = np.zeros((len(code_bits), *ref["beads"].shape), np.uint16)
+                if local_drift is not None:
+                    ref["local"] = ld.bin_yx(filtered_bit(local_drift, img[bits.index(local_drift)], np.zeros(3, int)))
         finally:
             if series == ref_series:
                 ref_ready.set()
@@ -454,6 +494,11 @@ def decode_psf(
         "illumination": str(illumination) if gains else None,
         "calibration": str(calibration) if calib is not None else None,
     }
+    if local_drift is not None:
+        info["local_drift"] = local_drift
+        ref.pop("local")
+        shifts = pd.concat([local_shifts[b] for b in all_bits if b in local_shifts])
+        shifts.round(4).to_csv(output / f"local_drift_{fov}.csv", index=False)
     # Per-bit ON levels from the central tiles
     by_center = _tile_jobs(code_img.shape[-2:], tile)
     jobs = sorted(by_center)
